@@ -1,6 +1,6 @@
 # Debian 13 hardening guide
 
-Reusable security configuration for Debian 13 systems. The examples include optional Tailscale and Kubernetes worker settings. Replace the example usernames, interface names and addresses with those for your environment.
+Reusable operating system and kernel security configuration for Debian 13 systems. Adapt the administrator account and network access rules to your environment.
 
 ## 1. Install security packages
 
@@ -61,15 +61,14 @@ Keep password-protected sudo for the administrator account. Confirm that there i
 
 ## 3. Host firewall with nftables
 
-The following example assumes Tailscale is already connected and SSH over it works. The addresses are placeholders for the control-plane and local worker Tailscale IPv4 addresses. Applying an incorrect firewall can lock out remote access, so retain a VPS console or another working management session.
+The following example permits SSH from a trusted administrator IPv4 address or subnet. Replace `<TRUSTED_ADMIN_IPV4_OR_CIDR>` before applying it. If you administer the host over IPv6, add an equivalent IPv6 rule. Retain console access or a working management session while testing firewall changes.
 
 Create `/etc/nftables.conf`, merging any existing firewall configuration that the host needs.
 
 ```nft
 #!/usr/sbin/nft -f
 
-define control_plane = 100.64.0.10
-define local_worker = 100.64.0.11
+define management_ipv4 = <TRUSTED_ADMIN_IPV4_OR_CIDR>
 
 table inet hostfw
 delete table inet hostfw
@@ -88,18 +87,8 @@ table inet hostfw {
         udp sport 67 udp dport 68 accept
         udp sport 547 udp dport 546 accept
 
-        # Tailscale WireGuard transport
-        udp dport 41641 accept
-
-        # SSH through Tailscale
-        iifname "tailscale0" tcp dport 22 accept
-
-        # Flannel VXLAN from trusted Kubernetes nodes
-        iifname "tailscale0" ip saddr { $control_plane, $local_worker } udp dport 8472 accept
-
-        # Kubelet and Prometheus Node Exporter
-        iifname "tailscale0" ip saddr $control_plane tcp dport 10250 accept
-        iifname "tailscale0" ip saddr $control_plane tcp dport 9100 counter accept
+        # SSH from the trusted management address or subnet
+        ip saddr $management_ipv4 tcp dport 22 accept
 
         counter drop
     }
@@ -111,7 +100,7 @@ table inet hostfw {
 }
 ```
 
-If the server does not run Kubernetes, omit the VXLAN and kubelet rules. Adjust the monitoring rule to match the trusted monitoring server. Restrict SSH further through the Tailnet access policy where appropriate.
+Add explicit input rules for any other services the host needs to provide.
 
 ```bash
 sudo nft -c -f /etc/nftables.conf
@@ -120,7 +109,7 @@ sudo systemctl enable --now nftables
 sudo nft list table inet hostfw
 ```
 
-This manages a dedicated host firewall table without flushing other tables used by Kubernetes or Tailscale. Separately verify public WAN forwarding and Kubernetes NodePort access. Incoming traffic DNATed to pods can traverse the forward chain.
+This manages a dedicated host firewall table without flushing other tables. If the host routes traffic between networks, review its forwarding policy separately.
 
 ## 4. Fail2ban
 
@@ -167,6 +156,10 @@ kernel.dmesg_restrict = 1
 # Process protection
 kernel.yama.ptrace_scope = 1
 
+# Restrict unprivileged performance events and eBPF
+kernel.perf_event_paranoid = 3
+kernel.unprivileged_bpf_disabled = 2
+
 # Filesystem protection
 fs.protected_hardlinks = 1
 fs.protected_symlinks = 1
@@ -198,17 +191,7 @@ sudo sysctl -p /etc/sysctl.d/99-hardening.conf
 sysctl kernel.unprivileged_bpf_disabled kernel.perf_event_paranoid
 ```
 
-The inspected VPS has `kernel.unprivileged_bpf_disabled=2`. This restricts unprivileged eBPF access. Kubernetes and VPN routing require their own forwarding settings, so review those before changing reverse-path filtering or IP forwarding.
-
-### Optional Falco compatibility setting
-
-On Debian kernels where level 3 requires `CAP_SYS_ADMIN` for perf events, Falco's least-privileged modern eBPF driver requires level 2. Level 2 permits suitable userspace performance counters while still restricting unprivileged kernel profiling. Apply this only on hosts that need it.
-
-```bash
-printf 'kernel.perf_event_paranoid = 2\n' |
-  sudo tee /etc/sysctl.d/99-falco-perf.conf >/dev/null
-sudo sysctl -p /etc/sysctl.d/99-falco-perf.conf
-```
+These settings restrict unprivileged eBPF access and performance event use. Review compatibility if the system requires profiling or kernel instrumentation.
 
 ## 6. AppArmor and Auditd
 
@@ -219,7 +202,7 @@ sudo auditctl -s
 sudo auditctl -l
 ```
 
-To forward audit events through the existing systemd journal collector, enable the kernel audit journal socket. Auditd continues recording its local audit trail.
+To make audit events available in the systemd journal, enable the kernel audit journal socket. Auditd continues recording its local audit trail.
 
 ```bash
 sudo systemctl enable --now systemd-journald-audit.socket
@@ -291,22 +274,7 @@ sudo systemctl start apt-daily-upgrade.service
 sudo journalctl -t apt-upgrade-status --since '5 minutes ago' --no-pager
 ```
 
-## 8. Centralized monitoring
-
-Use the existing monitoring infrastructure over a private network.
-
-| Component | Purpose |
-|---|---|
-| Prometheus Node Exporter | CPU, memory, disk and network metrics |
-| Grafana Alloy | Selected systemd journal events sent to Loki |
-| Falco | Host and container runtime threat detection |
-| Grafana | Dashboards and security alerts |
-
-Forward SSH authentication failures, Fail2ban bans and unbans, failed sudo attempts, OOM kills, filesystem errors, important service failures, selected audit security events and reboot-required warnings. Keep routine syscall, command-line and netfilter audit records on the local host.
-
-For a bandwidth-conscious remote worker, the existing configuration collects Falco metrics every 60 seconds, drops journal lines larger than 2 KiB, limits forwarded journal events to one per second with a burst of 20, and limits selected audit events to 0.2 per second with a burst of 10.
-
-## 9. Verify host hardening
+## 8. Verify host hardening
 
 ```bash
 sudo sshd -t
@@ -323,8 +291,4 @@ ss -lntu
 test ! -f /run/reboot-required || echo 'Reboot required'
 ```
 
-Check reachability from outside the private network for management ports and exposed Kubernetes services. Confirm that the monitoring targets are available and security events reach the central log store.
-
-## Additional work
-
-The inspected configuration also identified three improvements to review separately: distinct K3s server and agent tokens, explicit WAN forwarding restrictions for Kubernetes traffic, and least-privilege Tailnet access policies.
+Check network reachability from an authorized administration host and confirm that only intended services are accessible. Review the system journal and audit log for security events.

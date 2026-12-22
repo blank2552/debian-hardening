@@ -1,6 +1,6 @@
 # Debian 13 Hardening Guide
 
-A practical guide to securing Debian 13 systems.
+A practical guide to hardening the Debian 13 operating system and Linux kernel.
 
 ## Coverage
 
@@ -10,7 +10,7 @@ A practical guide to securing Debian 13 systems.
 - Fail2ban
 - AppArmor and Auditd
 - Automatic security updates
-- Logging and monitoring
+- System logging
 
 ## Getting started
 
